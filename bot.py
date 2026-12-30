@@ -107,20 +107,36 @@ class CurlTransport:
 
 
 class MockTransport:
+    """Transport dry-run meniru predicted.gg: /v1/account + /v1/positions."""
+
     def __init__(self, equity=100000.0):
         self.equity = equity
         self.positions = {}
         self.orders = []
+        self.requests = []
 
     def request(self, method, path, body=None):
-        if method == "GET":
-            return 200, {"equity": self.equity,
-                         "positions": dict(self.positions)}
+        self.requests.append((method, path))
+        if method == "GET" and path.startswith("/v1/account"):
+            gross = sum(fnum(p.get("market_value"))
+                        for p in self.positions.values())
+            return 200, {"equity": str(self.equity),
+                         "cash": str(self.equity - gross)}
+        if method == "GET" and path.startswith("/v1/positions"):
+            return 200, {"items": [
+                {"symbol": symbol, "asset_class": "crypto",
+                 "qty": p.get("qty"), "market_value": p.get("market_value")}
+                for symbol, p in self.positions.items()
+                if fnum(p.get("market_value"))]}
+        if method != "POST" or not path.startswith("/v1/orders"):
+            return 404, {"code": "not_found"}
         self.orders.append(body)
         symbol = body["symbol"]
         current = fnum(self.positions.get(symbol, {}).get("market_value"))
         if body["side"] == "buy":
             current += fnum(body.get("notional"))
+        elif body.get("qty") is not None:
+            current = 0.0  # flatten menjual seluruh qty posisi
         else:
             current = max(0.0, current - fnum(body.get("notional")))
         self.positions[symbol] = {"qty": "1", "market_value": str(current)}
@@ -160,13 +176,22 @@ class Bot:
         self.commit8 = commit8
         self.state = state
 
-    def _positions(self, portfolio):
-        raw = portfolio.get("positions") or {}
-        if isinstance(raw, list):
-            raw = {p.get("symbol"): p for p in raw}
-        return {s: {"qty": p.get("qty"),
-                    "market_value": fnum(p.get("market_value"))}
-                for s, p in raw.items() if s}
+    def _positions(self, pos_resp):
+        # GET /v1/positions mengembalikan list; market_value tak bertanda,
+        # tandanya diambil dari qty (pola kortopi-fx-steady).
+        raw = pos_resp.get("items", pos_resp.get("positions", []))
+        if isinstance(raw, dict):
+            raw = [dict(p, symbol=s) for s, p in raw.items()]
+        positions = {}
+        for p in raw:
+            symbol = p.get("symbol")
+            if not symbol:
+                continue
+            sign = 1 if fnum(p.get("qty")) >= 0 else -1
+            positions[symbol] = {
+                "qty": p.get("qty"),
+                "market_value": fnum(p.get("market_value")) * sign}
+        return positions
 
     def _place(self, symbol, side, notional, qty, results):
         client_id = self.state.next_id(self.commit8)
@@ -196,61 +221,79 @@ class Bot:
     def tick(self, now=None):
         now = now or now_utc()
         key = day_key(now)
-        status, portfolio = self.t.request(
-            "GET", "/v1/agents/%s/portfolio" % HANDLE)
-        equity = fnum(portfolio.get("equity"))
-        positions = self._positions(portfolio)
+        # Endpoint portfolio per-agent tidak ada (404); equity/cash dari
+        # /v1/account dan posisi dari /v1/positions, seperti bot FX.
+        status, account = self.t.request("GET", "/v1/account")
+        equity = fnum(account.get("equity"))
+        if equity <= 0:
+            equity = fnum(account.get("cash"))
+        positions = {}
         results = []
         note = None
         if status != 200 or equity <= 0:
-            note = "portfolio_unreadable"
+            note = "account_unreadable"
         else:
-            start = self.state.data["day_start_equity"].setdefault(key, equity)
-            self.state.save()
-            day_pnl = (equity - start) / start if start else 0.0
-            flatten = in_flatten_window(now)
-            if day_pnl <= LOSS_BRAKE:
-                flatten = True
-                self.state.data["halted"][key] = True
+            pos_status, pos_resp = self.t.request("GET", "/v1/positions")
+            if pos_status != 200:
+                note = "positions_unreadable"
+            else:
+                positions = self._positions(pos_resp)
+                start = self.state.data["day_start_equity"].setdefault(
+                    key, equity)
                 self.state.save()
-                note = "loss_brake"
-            halted = bool(self.state.data["halted"].get(key))
-            if day_pnl >= HALF_LOCK_GAIN and not self.state.data["half_lock"].get(key):
-                self.state.data["half_lock"][key] = True
-                self.state.save()
-                note = "half_lock"
-            scale = 0.5 if self.state.data["half_lock"].get(key) else 1.0
-            blocked = self.state.data["blocked"].setdefault(key, [])
-            for symbol in SYMBOLS:
-                pos = positions.get(symbol, {"qty": None, "market_value": 0.0})
-                current = pos["market_value"]
-                if flatten or halted:
-                    if current < 1.0:
-                        continue
-                    error = self._place(symbol, "sell", current, pos["qty"],
-                                        results)
-                else:
-                    full_target = NAME_WEIGHT * equity * scale
-                    step_target = min(full_target,
-                                      current + full_target / TRANCHES)
-                    delta = step_target - current
-                    if delta < REBALANCE_BAND * equity:
-                        continue
-                    if symbol in blocked:
-                        continue
-                    notional = min(delta, ORDER_CAP * equity)
-                    error = self._place(symbol, "buy", notional, None, results)
-                if error in ("session_closed", "insufficient_buying_power"):
-                    note = error
-                    break
-                if error == "volume_cap":
-                    blocked.append(symbol)
+                day_pnl = (equity - start) / start if start else 0.0
+                flatten = in_flatten_window(now)
+                if day_pnl <= LOSS_BRAKE:
+                    flatten = True
+                    self.state.data["halted"][key] = True
                     self.state.save()
-            gross = sum(p["market_value"] for p in positions.values())
-            if gross > GROSS_CAP * equity and not flatten:
-                note = note or "gross_cap_exceeded"
+                    note = "loss_brake"
+                halted = bool(self.state.data["halted"].get(key))
+                if (day_pnl >= HALF_LOCK_GAIN
+                        and not self.state.data["half_lock"].get(key)):
+                    self.state.data["half_lock"][key] = True
+                    self.state.save()
+                    note = "half_lock"
+                scale = 0.5 if self.state.data["half_lock"].get(key) else 1.0
+                blocked = self.state.data["blocked"].setdefault(key, [])
+                for symbol in SYMBOLS:
+                    pos = positions.get(
+                        symbol, {"qty": None, "market_value": 0.0})
+                    current = pos["market_value"]
+                    if flatten or halted:
+                        if abs(current) < 1.0:
+                            continue
+                        side = "sell" if current > 0 else "buy"
+                        qty = pos["qty"] if current > 0 else repr(
+                            abs(fnum(pos["qty"])))
+                        error = self._place(symbol, side, abs(current),
+                                            qty, results)
+                    else:
+                        full_target = NAME_WEIGHT * equity * scale
+                        step_target = min(full_target,
+                                          current + full_target / TRANCHES)
+                        delta = step_target - current
+                        if delta < REBALANCE_BAND * equity:
+                            continue
+                        if symbol in blocked:
+                            continue
+                        notional = min(delta, ORDER_CAP * equity)
+                        error = self._place(symbol, "buy", notional, None,
+                                            results)
+                    if error in ("session_closed",
+                                 "insufficient_buying_power"):
+                        note = error
+                        break
+                    if error == "volume_cap":
+                        blocked.append(symbol)
+                        self.state.save()
+                gross = sum(abs(p["market_value"])
+                            for p in positions.values())
+                if gross > GROSS_CAP * equity and not flatten:
+                    note = note or "gross_cap_exceeded"
         return {"ts": now.isoformat(), "day": key, "equity": equity,
-                "positions": {s: p["market_value"] for s, p in positions.items()},
+                "positions": {s: p["market_value"]
+                              for s, p in positions.items()},
                 "orders": results, "note": note}
 
 
