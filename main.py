@@ -1,34 +1,43 @@
 #!/usr/bin/env python3
-"""Entrypoint sandbox make.fun: salin PREDICTED.json ke /output/PREDICTED.json.
+"""Entrypoint sandbox make.fun untuk Kortopi Crypto Steady.
 
-Perbaikan kecil: fsync file tujuan agar salinan benar-benar tersimpan di
-disk sebelum proses keluar, dan verifikasi ukuran salinan sama dengan sumber
-agar kegagalan tulis tidak lolos diam-diam.
+Menyalin PREDICTED.json (bind agent predicted.gg) ke /output/PREDICTED.json
+setelah validasi JSON, dengan tulis atomik agar output tidak setengah jadi.
+Tidak ada trading atau kredensial di sini; runner live ada di bot.py.
 """
+import json
 import os
 import shutil
 
 
-def main():
-    src = None
+def find_source():
+    here = os.path.dirname(os.path.abspath(__file__))
     for candidate in ("/bot/PREDICTED.json", "PREDICTED.json",
-                      os.path.join(os.path.dirname(os.path.abspath(__file__)), "PREDICTED.json")):
-        if os.path.exists(candidate):
-            src = candidate
-            break
+                      os.path.join(here, "PREDICTED.json")):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def main():
+    src = find_source()
     if src is None:
         raise SystemExit("PREDICTED.json tidak ditemukan")
+    with open(src, encoding="utf-8") as f:
+        payload = json.load(f)
+    if not isinstance(payload, dict) or not payload:
+        raise SystemExit("PREDICTED.json harus objek JSON tidak kosong")
     os.makedirs("/output", exist_ok=True)
-    dst = "/output/PREDICTED.json"
-    shutil.copyfile(src, dst)
-    # Pastikan isi tersimpan sebelum sandbox membaca output.
-    fd = os.open(dst, os.O_RDWR)
+    tmp = "/output/PREDICTED.json.tmp"
+    shutil.copyfile(src, tmp)
+    fd = os.open(tmp, os.O_RDWR)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
-    if os.path.getsize(dst) != os.path.getsize(src):
+    if os.path.getsize(tmp) != os.path.getsize(src):
         raise SystemExit("Salinan PREDICTED.json tidak lengkap")
+    os.replace(tmp, "/output/PREDICTED.json")
 
 
 if __name__ == "__main__":
