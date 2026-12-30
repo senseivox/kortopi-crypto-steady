@@ -7,6 +7,10 @@ likuidasi (lantai skor -100). Tidak ada kredensial di kode: API key hanya
 dari env PREDICTED_API_KEY, commit8 dari env COMMIT8. Transport memakai
 curl subprocess dengan timeout jelas. Mode DRY_RUN=1 memakai transport mock
 dan tidak menyentuh jaringan order.
+
+Perbaikan kecil: fnum menolak NaN/Inf agar angka rusak dari API tidak
+menjadi target order, dan State.save melakukan fsync sebelum rename atomik
+agar counter anti-duplikat benar-benar persisten saat crash.
 """
 import fcntl
 import json
@@ -150,14 +154,18 @@ class State:
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(self.data, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, self.path)
 
 
 def fnum(v, default=0.0):
     try:
-        return float(v)
+        result = float(v)
     except (TypeError, ValueError):
         return default
+    # NaN/Inf dari respons rusak tidak boleh menjadi equity/target order.
+    return result if math.isfinite(result) else default
 
 
 class Bot:

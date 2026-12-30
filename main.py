@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Entrypoint sandbox make.fun: salin PREDICTED.json ke /output/PREDICTED.json."""
+"""Entrypoint sandbox make.fun: salin PREDICTED.json ke /output/PREDICTED.json.
+
+Perbaikan kecil: fsync file tujuan agar salinan benar-benar tersimpan di
+disk sebelum proses keluar, dan verifikasi ukuran salinan sama dengan sumber
+agar kegagalan tulis tidak lolos diam-diam.
+"""
 import os
 import shutil
 
@@ -14,7 +19,16 @@ def main():
     if src is None:
         raise SystemExit("PREDICTED.json tidak ditemukan")
     os.makedirs("/output", exist_ok=True)
-    shutil.copyfile(src, "/output/PREDICTED.json")
+    dst = "/output/PREDICTED.json"
+    shutil.copyfile(src, dst)
+    # Pastikan isi tersimpan sebelum sandbox membaca output.
+    fd = os.open(dst, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if os.path.getsize(dst) != os.path.getsize(src):
+        raise SystemExit("Salinan PREDICTED.json tidak lengkap")
 
 
 if __name__ == "__main__":
